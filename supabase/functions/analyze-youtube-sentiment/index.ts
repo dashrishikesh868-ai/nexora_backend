@@ -632,13 +632,13 @@ serve(async (req: Request) => {
     }
 
     // 4. Parse request payload
-    let body: { videoId?: string; maxComments?: number };
+    let body: { videoId?: string; videoUrl?: string; url?: string; query?: string; maxComments?: number };
     try {
       body = await req.json();
     } catch {
       return new Response(
         JSON.stringify({
-          error: "Malformed request. Expected valid JSON body with 'videoId' field.",
+          error: "Malformed request. Expected valid JSON body with 'videoId' or 'url' field.",
           code: "INVALID_JSON_BODY",
         }),
         {
@@ -648,11 +648,11 @@ serve(async (req: Request) => {
       );
     }
 
-    const rawVideoId = body?.videoId;
-    if (!rawVideoId || typeof rawVideoId !== "string" || rawVideoId.trim() === "") {
+    const rawInput = body?.videoId || body?.videoUrl || body?.url || body?.query;
+    if (!rawInput || typeof rawInput !== "string" || rawInput.trim() === "") {
       return new Response(
         JSON.stringify({
-          error: "Missing required parameter: 'videoId' is required.",
+          error: "Missing required parameter: 'videoId' or 'url' is required.",
           code: "MISSING_VIDEO_ID",
         }),
         {
@@ -662,11 +662,11 @@ serve(async (req: Request) => {
       );
     }
 
-    const videoId = extractVideoId(rawVideoId);
+    const videoId = extractVideoId(rawInput);
     if (!videoId) {
       return new Response(
         JSON.stringify({
-          error: `Invalid YouTube video ID or URL: "${rawVideoId}". Expected an 11-character video ID or valid YouTube video URL.`,
+          error: `Invalid YouTube video ID or URL: "${rawInput}". Expected a valid YouTube URL (e.g. https://www.youtube.com/watch?v=...) or 11-character video ID.`,
           code: "INVALID_VIDEO_ID",
         }),
         {
@@ -675,6 +675,7 @@ serve(async (req: Request) => {
         }
       );
     }
+
 
     // Safety limit to prevent excessive API usage and quota exhaustion
     const maxCommentsToFetch = Math.min(Math.max(Number(body?.maxComments) || 50, 1), 100);
