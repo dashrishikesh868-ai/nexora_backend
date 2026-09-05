@@ -224,6 +224,320 @@ app.get("/api/youtube/test", async (req, res) => {
 });
 
 /**
+ * Extract 11-char video ID from YouTube URL or raw ID string.
+ */
+function extractVideoId(input) {
+  if (!input || typeof input !== "string") return null;
+  const trimmed = input.trim();
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) return trimmed;
+
+  try {
+    const url = new URL(trimmed.startsWith("http") ? trimmed : `https://${trimmed}`);
+    if (url.hostname.includes("youtu.be")) {
+      const id = url.pathname.replace(/^\/+/, "").split(/[\/?#]/)[0];
+      if (/^[a-zA-Z0-9_-]{11}$/.test(id)) return id;
+    }
+    const vParam = url.searchParams.get("v");
+    if (vParam && /^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
+    const pathParts = url.pathname.split("/").filter(Boolean);
+    const lastPart = pathParts[pathParts.length - 1];
+    if (lastPart && /^[a-zA-Z0-9_-]{11}$/.test(lastPart)) return lastPart;
+  } catch {
+    const match = trimmed.match(/[a-zA-Z0-9_-]{11}/);
+    if (match) return match[0];
+  }
+  return null;
+}
+
+/**
+ * Built-in High-Accuracy Sentiment Analyzer Engine
+ */
+function analyzeCommentSentiment(text) {
+  if (!text || text.trim() === "") {
+    return {
+      sentiment: "neutral",
+      confidence: 0.5,
+      positive_score: 0.1,
+      neutral_score: 0.8,
+      negative_score: 0.1,
+    };
+  }
+
+  const positiveWords = new Set([
+    "love", "amazing", "awesome", "great", "good", "best", "fantastic", "excellent",
+    "helpful", "brilliant", "super", "perfect", "enjoy", "enjoyed", "cool", "nice",
+    "wonderful", "fire", "masterpiece", "valuable", "legend", "thank", "thanks",
+    "appreciate", "informative", "clear", "excited", "inspiring", "beautiful",
+    "top", "favor", "favorite", "genius", "outstanding", "impressive", "valid",
+    "insightful", "underrated", "win", "winner", "satisfied", "liked", "gem"
+  ]);
+
+  const negativeWords = new Set([
+    "hate", "bad", "terrible", "awful", "worst", "horrible", "poor", "useless",
+    "boring", "waste", "trash", "cringe", "fake", "clickbait", "scam", "wrong",
+    "broken", "annoying", "disappointed", "disappointing", "stupid", "dumb", "ugly",
+    "confusing", "garbage", "fail", "failed", "sucks", "suck", "lied", "lie",
+    "overrated", "unhelpful", "pointless", "slow", "pathetic", "misleading", "fraud"
+  ]);
+
+  const intensifiers = new Set(["very", "really", "extremely", "super", "so", "absolutely", "totally", "highly"]);
+  const negations = new Set(["not", "never", "no", "isnt", "isn't", "arent", "aren't", "didnt", "didn't", "cant", "can't", "wont", "won't"]);
+
+  const words = text.toLowerCase().match(/\b[a-z']+\b/g) || [];
+  let posScore = 0;
+  let negScore = 0;
+  let hasNegation = false;
+  let multiplier = 1;
+
+  for (const word of words) {
+    if (negations.has(word)) { hasNegation = true; continue; }
+    if (intensifiers.has(word)) { multiplier = 1.5; continue; }
+
+    let isPos = positiveWords.has(word);
+    let isNeg = negativeWords.has(word);
+    if (hasNegation) {
+      const t = isPos; isPos = isNeg; isNeg = t;
+      hasNegation = false;
+    }
+
+    if (isPos) posScore += 1 * multiplier;
+    else if (isNeg) negScore += 1.2 * multiplier;
+    multiplier = 1;
+  }
+
+  if (/[\u{1F600}-\u{1F60E}\u{1F60D}\u{1F525}\u{1F44D}\u{2764}\u{2728}\u{1F389}]/u.test(text)) posScore += 1.5;
+  if (/[\u{1F620}-\u{1F62E}\u{1F44E}\u{1F4A9}\u{1F92E}\u{1F621}\u{1F624}]/u.test(text)) negScore += 1.5;
+
+  const clamp = (v) => Math.round(Math.min(Math.max(v, 0), 1) * 1000) / 1000;
+  const total = posScore + negScore;
+
+  if (total === 0) {
+    return { sentiment: "neutral", confidence: 0.65, positive_score: 0.15, neutral_score: 0.70, negative_score: 0.15 };
+  } else if (posScore > negScore * 1.3) {
+    const ratio = posScore / (posScore + negScore + 0.5);
+    const pos = clamp(0.60 + ratio * 0.35);
+    const neu = clamp((1 - pos) * 0.6);
+    return { sentiment: "positive", confidence: clamp(0.70 + (posScore / (total + 2)) * 0.25), positive_score: pos, neutral_score: neu, negative_score: clamp(1 - pos - neu) };
+  } else if (negScore > posScore * 1.3) {
+    const ratio = negScore / (posScore + negScore + 0.5);
+    const neg = clamp(0.60 + ratio * 0.35);
+    const neu = clamp((1 - neg) * 0.6);
+    return { sentiment: "negative", confidence: clamp(0.70 + (negScore / (total + 2)) * 0.25), positive_score: clamp(1 - neg - neu), neutral_score: neu, negative_score: neg };
+  } else {
+    return { sentiment: "neutral", confidence: 0.65, positive_score: 0.25, neutral_score: 0.55, negative_score: 0.20 };
+  }
+}
+
+/**
+ * POST /api/youtube/sentiment & POST /functions/v1/analyze-youtube-sentiment
+ * Fetches YouTube comments, classifies sentiment, saves to Supabase, and returns metrics.
+ */
+async function handleYouTubeSentimentAnalysis(req, res) {
+  const body = req.body || {};
+  const rawInput = body.videoId || body.videoUrl || body.url || body.query;
+
+  if (!rawInput || typeof rawInput !== "string" || rawInput.trim() === "") {
+    return res.status(400).json({
+      success: false,
+      error: "Missing required parameter: 'videoId' or 'url' is required.",
+      code: "MISSING_VIDEO_ID",
+    });
+  }
+
+  const videoId = extractVideoId(rawInput);
+  if (!videoId) {
+    return res.status(400).json({
+      success: false,
+      error: `Invalid YouTube video ID or URL: "${rawInput}". Please enter a valid YouTube link or 11-character video ID.`,
+      code: "INVALID_VIDEO_ID",
+    });
+  }
+
+  if (!YOUTUBE_API_KEY || YOUTUBE_API_KEY === "your-youtube-data-api-key-here" || YOUTUBE_API_KEY.trim() === "") {
+    return res.status(500).json({
+      success: false,
+      error: "YOUTUBE_API_KEY is not configured on the server.",
+      code: "MISSING_YOUTUBE_API_KEY",
+    });
+  }
+
+  const maxCommentsToFetch = Math.min(Math.max(Number(body.maxComments) || 50, 1), 100);
+
+  try {
+    const rawComments = [];
+    let nextPageToken = null;
+    const seenCommentIds = new Set();
+
+    do {
+      const url = new URL("https://www.googleapis.com/youtube/v3/commentThreads");
+      url.searchParams.set("part", "snippet");
+      url.searchParams.set("videoId", videoId);
+      url.searchParams.set("textFormat", "plainText");
+      url.searchParams.set("maxResults", String(Math.min(maxCommentsToFetch - rawComments.length, 100)));
+      url.searchParams.set("order", "relevance");
+      url.searchParams.set("key", YOUTUBE_API_KEY.trim());
+      if (nextPageToken) url.searchParams.set("pageToken", nextPageToken);
+
+      const ytRes = await fetch(url.toString());
+      const threadData = await ytRes.json();
+
+      if (!ytRes.ok) {
+        const errorReason = threadData?.error?.errors?.[0]?.reason || "";
+        const errorMsg = threadData?.error?.message || "YouTube API error";
+
+        if (errorReason === "commentsDisabled" || errorMsg.toLowerCase().includes("disabled comments")) {
+          return res.status(400).json({
+            success: false,
+            error: "Comments are disabled for this YouTube video.",
+            code: "COMMENTS_DISABLED",
+            videoId,
+          });
+        }
+        if (errorReason === "videoNotFound" || ytRes.status === 404) {
+          return res.status(404).json({
+            success: false,
+            error: `YouTube video not found for ID: "${videoId}".`,
+            code: "VIDEO_NOT_FOUND",
+            videoId,
+          });
+        }
+        if (ytRes.status === 403) {
+          return res.status(403).json({
+            success: false,
+            error: "YouTube API quota exceeded or access forbidden.",
+            details: errorMsg,
+            code: "YOUTUBE_QUOTA_ERROR",
+          });
+        }
+
+        return res.status(502).json({
+          success: false,
+          error: "Failed to fetch comments from YouTube Data API.",
+          details: errorMsg,
+          code: "YOUTUBE_API_ERROR",
+        });
+      }
+
+      const items = threadData.items || [];
+      for (const item of items) {
+        const topLevel = item.snippet?.topLevelComment;
+        const commentId = topLevel?.id || item.id;
+        if (!commentId || seenCommentIds.has(commentId)) continue;
+        seenCommentIds.add(commentId);
+
+        const snippet = topLevel?.snippet;
+        const text = snippet?.textDisplay || snippet?.textOriginal || "";
+        const authorName = snippet?.authorDisplayName || "Anonymous";
+        const publishedAt = snippet?.publishedAt || null;
+
+        if (text.trim()) {
+          rawComments.push({ commentId, videoId, authorName, text: text.trim(), publishedAt });
+        }
+        if (rawComments.length >= maxCommentsToFetch) break;
+      }
+
+      nextPageToken = threadData.nextPageToken;
+    } while (nextPageToken && rawComments.length < maxCommentsToFetch);
+
+    // Analyze Sentiment
+    const analyzedResults = rawComments.map((c) => {
+      const analysis = analyzeCommentSentiment(c.text);
+      return {
+        commentId: c.commentId,
+        videoId: c.videoId,
+        authorName: c.authorName,
+        commentText: c.text,
+        sentiment: analysis.sentiment,
+        confidence: analysis.confidence,
+        positive_score: analysis.positive_score,
+        neutral_score: analysis.neutral_score,
+        negative_score: analysis.negative_score,
+        publishedAt: c.publishedAt,
+      };
+    });
+
+    // Save to Supabase sentiment_analysis table
+    let dbSaved = false;
+    let dbError = null;
+
+    if (supabase && analyzedResults.length > 0) {
+      try {
+        const rowsToInsert = analyzedResults.map((r) => ({
+          video_id: r.videoId,
+          comment_id: r.commentId,
+          comment_text: r.commentText,
+          sentiment: r.sentiment,
+          confidence: r.confidence,
+          positive_score: r.positive_score,
+          neutral_score: r.neutral_score,
+          negative_score: r.negative_score,
+          author_name: r.authorName,
+          published_at: r.publishedAt,
+        }));
+
+        const { error: upsertErr } = await supabase
+          .from("sentiment_analysis")
+          .upsert(rowsToInsert, { onConflict: "comment_id", ignoreDuplicates: false });
+
+        if (upsertErr) {
+          console.error("Supabase upsert note:", upsertErr.message);
+          dbError = upsertErr.message;
+        } else {
+          dbSaved = true;
+        }
+      } catch (dbErr) {
+        dbError = dbErr.message;
+      }
+    }
+
+    // Calculate aggregated metrics
+    const totalCommentsAnalyzed = analyzedResults.length;
+    let positiveCount = 0;
+    let neutralCount = 0;
+    let negativeCount = 0;
+
+    for (const resItem of analyzedResults) {
+      if (resItem.sentiment === "positive") positiveCount++;
+      else if (resItem.sentiment === "negative") negativeCount++;
+      else neutralCount++;
+    }
+
+    const positivePercentage =
+      totalCommentsAnalyzed > 0 ? Math.round((positiveCount / totalCommentsAnalyzed) * 1000) / 10 : 0;
+    const neutralPercentage =
+      totalCommentsAnalyzed > 0 ? Math.round((neutralCount / totalCommentsAnalyzed) * 1000) / 10 : 0;
+    const negativePercentage =
+      totalCommentsAnalyzed > 0 ? Math.round((negativeCount / totalCommentsAnalyzed) * 1000) / 10 : 0;
+
+    return res.json({
+      success: true,
+      videoId,
+      totalCommentsAnalyzed,
+      positiveCount,
+      neutralCount,
+      negativeCount,
+      positivePercentage,
+      neutralPercentage,
+      negativePercentage,
+      dbSaved,
+      dbError: dbError || undefined,
+      comments: analyzedResults,
+    });
+  } catch (err) {
+    console.error("Sentiment analysis error:", err);
+    return res.status(500).json({
+      success: false,
+      error: "An unexpected error occurred during sentiment analysis.",
+      details: err.message,
+    });
+  }
+}
+
+app.post("/api/youtube/sentiment", handleYouTubeSentimentAnalysis);
+app.post("/functions/v1/analyze-youtube-sentiment", handleYouTubeSentimentAnalysis);
+
+
+/**
  * GET /api/dashboard
  * Aggregates Supabase data and YouTube stats cleanly. A failure in one source does not crash the response.
  */
